@@ -1079,6 +1079,7 @@ async def test_update_page_with_xhtml_format(client, mock_confluence_fetcher):
 
     mock_confluence_fetcher.update_page.assert_called_once()
     call_kwargs = mock_confluence_fetcher.update_page.call_args.kwargs
+    assert call_kwargs["page_width"] is None
     assert call_kwargs["body"] == xhtml_body
     assert call_kwargs["is_markdown"] is False
     assert call_kwargs["content_representation"] == "storage"

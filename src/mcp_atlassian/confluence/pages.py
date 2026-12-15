@@ -969,7 +969,8 @@ class PagesMixin(ConfluenceClient):
             enable_heading_anchors: Whether to enable automatic heading anchor generation (default: False, keyword-only)
             content_representation: Content format when is_markdown=False ('wiki' or 'storage', keyword-only)
             emoji: Optional emoji character for the page title icon (keyword-only). Pass empty string to remove emoji.
-            page_width: Optional page layout width ('full-width', 'max', or 'default', keyword-only). Pass empty string to reset to default.
+            page_width: Omit to preserve the current layout. Pass 'full-width',
+                'max', or 'default' to set it, or an empty string to reset it.
             table_layout: Optional table width preset for markdown tables ('full-width', 'wide', 'default', keyword-only)
             content_type: Content type of the existing content ('page' or 'blogpost', keyword-only).
                 Fetched from Confluence when omitted; the v1 API rejects an update whose
@@ -1015,20 +1016,37 @@ class PagesMixin(ConfluenceClient):
                 logger.debug(
                     f"Using v1 API for token/basic authentication to update page '{page_id}'"
                 )
-                update_kwargs = {
-                    "page_id": path_segment(page_id),
+                # The SDK's update_page always overwrites both appearance
+                # properties. Omit metadata here and only change width below
+                # when the caller explicitly requests it.
+                content_id = path_segment(page_id)
+                stored_type = content_type or self._get_content_type(page_id)
+                history = self.confluence.history(content_id)
+                data: dict[str, Any] = {
+                    "id": content_id,
+                    "type": stored_type,
                     "title": title,
-                    "body": final_body,
-                    "type": content_type or self._get_content_type(page_id),
-                    "representation": representation,
-                    "minor_edit": is_minor_edit,
-                    "version_comment": version_comment,
-                    "always_update": True,
+                    "body": {
+                        representation: {
+                            "value": final_body,
+                            "representation": representation,
+                        }
+                    },
+                    "version": {
+                        "number": history["lastUpdated"]["number"] + 1,
+                        "minorEdit": is_minor_edit,
+                    },
                 }
+                if version_comment:
+                    data["version"]["message"] = version_comment
                 if parent_id:
-                    update_kwargs["parent_id"] = parent_id
+                    data["ancestors"] = [{"type": "page", "id": parent_id}]
 
-                self.confluence.update_page(**update_kwargs)
+                self.confluence.put(
+                    f"rest/api/content/{content_id}",
+                    data=data,
+                    params={"status": "current"},
+                )
 
             # Set or remove the page emoji if provided
             if emoji is not None:
@@ -1079,7 +1097,7 @@ class PagesMixin(ConfluenceClient):
         a heading is a boundary too (that wrapper is not replaced). Other
         wrappers are unchanged. This is lossless: macros, layouts, mentions,
         and all other Confluence-specific elements outside the target section
-        are preserved.
+        are preserved. The page width is unchanged.
 
         Args:
             page_id: The ID of the page to update.

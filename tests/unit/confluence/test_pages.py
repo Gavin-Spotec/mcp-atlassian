@@ -3,6 +3,7 @@
 from unittest.mock import ANY, MagicMock, PropertyMock, patch
 
 import pytest
+from atlassian import Confluence
 from atlassian.errors import ApiError
 from requests.exceptions import ConnectionError, HTTPError
 
@@ -25,6 +26,7 @@ class TestPagesMixin:
             mixin = PagesMixin()
             # Copy the necessary attributes from our mocked client
             mixin.confluence = confluence_client.confluence
+            mixin.confluence.history.return_value = {"lastUpdated": {"number": 1}}
             mixin.config = confluence_client.config
             mixin.preprocessor = confluence_client.preprocessor
             return mixin
@@ -223,12 +225,13 @@ class TestPagesMixin:
         }
         pages_mixin.confluence.get_page_by_id.return_value = page
 
-        def update(**kwargs):
-            assert kwargs["representation"] == "storage"
-            page["body"]["storage"]["value"] = kwargs["body"]
-            page["version"]["number"] += 1
+        def update(path: str, *, data: dict, params: dict) -> None:
+            assert data["body"]["storage"]["representation"] == "storage"
+            page["body"] = data["body"]
+            page["version"] = data["version"]
 
-        pages_mixin.confluence.update_page.side_effect = update
+        pages_mixin.confluence.history.return_value = {"lastUpdated": page["version"]}
+        pages_mixin.confluence.put.side_effect = update
         first = pages_mixin.get_page_content("123", convert_to_markdown=False)
         edited = first.content + "<p>New paragraph</p>"
         pages_mixin.update_page(
@@ -602,18 +605,79 @@ class TestPagesMixin:
             )
 
             # Assert
-            # Verify update_page was called with the correct arguments
-            # We now include type='page' and always_update=True parameters
-            pages_mixin.confluence.update_page.assert_called_once_with(
-                page_id=page_id,
-                title=title,
-                body=body,
-                type="page",
-                representation="storage",
-                minor_edit=is_minor_edit,
-                version_comment=version_comment,
-                always_update=True,
+            pages_mixin.confluence.history.assert_called_once_with(page_id)
+            pages_mixin.confluence.put.assert_called_once_with(
+                f"rest/api/content/{page_id}",
+                params={"status": "current"},
+                data={
+                    "id": page_id,
+                    "title": title,
+                    "type": "page",
+                    "body": {"storage": {"value": body, "representation": "storage"}},
+                    "version": {
+                        "number": 2,
+                        "minorEdit": is_minor_edit,
+                        "message": version_comment,
+                    },
+                },
             )
+            assert result is mock_document
+
+    @pytest.mark.parametrize("section", [False, True], ids=["whole-page", "section"])
+    def test_update_preserves_page_width(
+        self, pages_mixin: PagesMixin, section: bool
+    ) -> None:
+        """Exercise the SDK down to the REST request, including section write-back."""
+        sdk = Confluence(url="https://example.invalid/wiki")
+        pages_mixin.confluence = sdk
+        page = ConfluencePage(
+            id="123",
+            title="Report",
+            content="<h2>Changes</h2><p>old</p>",
+            page_width="full-width",
+        )
+        image = '<ac:image><ri:attachment ri:filename="after.png" /></ac:image>'
+        with (
+            patch.object(pages_mixin, "get_page_content", return_value=page),
+            patch.object(sdk, "history", return_value={"lastUpdated": {"number": 2}}),
+            patch.object(sdk, "request") as request,
+        ):
+            if section:
+                pages_mixin.update_page_section(
+                    "123", "Changes", image, content_format="storage"
+                )
+            else:
+                pages_mixin.update_page(
+                    "123", "Report", image, is_markdown=False, content_type="page"
+                )
+
+        request.assert_called_once()
+        assert request.call_args.args == ("PUT",)
+        assert request.call_args.kwargs["path"] == "rest/api/content/123"
+        data = request.call_args.kwargs["data"]
+        assert "after.png" in data["body"]["storage"]["value"]
+        assert data["version"] == {"number": 3, "minorEdit": False}
+        assert "metadata" not in data
+
+    @pytest.mark.parametrize(
+        ("width", "expected"),
+        [
+            ("full-width", "full-width"),
+            ("max", "max"),
+            ("default", "default"),
+            ("", None),
+        ],
+    )
+    def test_update_applies_explicit_page_width(
+        self, pages_mixin: PagesMixin, width: str, expected: str | None
+    ) -> None:
+        """An explicit value still sets the layout, and an empty value resets it."""
+        with (
+            patch.object(pages_mixin, "_set_page_width") as set_width,
+            patch.object(pages_mixin, "get_page_content"),
+        ):
+            pages_mixin.update_page("123", "Report", "New text", page_width=width)
+        set_width.assert_called_once_with("123", expected)
 
     def test_update_page_blogpost_keeps_content_type(self, pages_mixin):
         """A blog post is updated with type 'blogpost', not 'page' (#668)."""
@@ -628,7 +692,7 @@ class TestPagesMixin:
             pages_mixin.update_page(page_id, "Blog", "<p>x</p>", is_markdown=False)
 
         pages_mixin.confluence.get_page_by_id.assert_called_once_with(page_id=page_id)
-        assert pages_mixin.confluence.update_page.call_args.kwargs["type"] == "blogpost"
+        assert pages_mixin.confluence.put.call_args.kwargs["data"]["type"] == "blogpost"
 
     def test_update_page_given_content_type_skips_lookup(self, pages_mixin):
         """A known content type is passed through without fetching the content."""
@@ -638,7 +702,7 @@ class TestPagesMixin:
             )
 
         pages_mixin.confluence.get_page_by_id.assert_not_called()
-        assert pages_mixin.confluence.update_page.call_args.kwargs["type"] == "blogpost"
+        assert pages_mixin.confluence.put.call_args.kwargs["data"]["type"] == "blogpost"
 
     def test_update_page_emoji_removal_failure_is_reported(self, pages_mixin):
         """Test that a failed emoji removal prevents returning stale page data."""
@@ -749,10 +813,12 @@ class TestPagesMixin:
     def test_update_page_error(self, pages_mixin):
         """Test error handling when updating a page."""
         # Arrange
-        pages_mixin.confluence.update_page.side_effect = Exception("API Error")
+        pages_mixin.confluence.put.side_effect = HTTPError("API Error")
 
         # Act/Assert
-        with pytest.raises(Exception, match="Failed to update page"):
+        with pytest.raises(
+            Exception, match="Failed to update page 987654321: API Error"
+        ):
             pages_mixin.update_page("987654321", "Test Page", "<p>Content</p>")
 
     def test_update_page_with_wiki_format(self, pages_mixin):
@@ -783,15 +849,20 @@ class TestPagesMixin:
             )
 
             # Assert
-            pages_mixin.confluence.update_page.assert_called_once_with(
-                page_id=page_id,
-                title=title,
-                body=wiki_body,  # Should be passed as-is
-                type="page",
-                representation="wiki",  # Should use wiki representation
-                minor_edit=False,
-                version_comment=version_comment,
-                always_update=True,
+            pages_mixin.confluence.put.assert_called_once_with(
+                f"rest/api/content/{page_id}",
+                params={"status": "current"},
+                data={
+                    "id": page_id,
+                    "title": title,
+                    "type": "page",
+                    "body": {"wiki": {"value": wiki_body, "representation": "wiki"}},
+                    "version": {
+                        "number": 2,
+                        "minorEdit": False,
+                        "message": version_comment,
+                    },
+                },
             )
 
             # Verify no markdown conversion happened
@@ -1507,16 +1578,26 @@ class TestPagesMixin:
                 markdown_body, enable_heading_anchors=False, table_layout=None
             )
 
-            # Verify update_page was called with the converted content
-            pages_mixin.confluence.update_page.assert_called_once_with(
-                page_id=page_id,
-                title=title,
-                body=storage_format,
-                type="page",
-                representation="storage",
-                minor_edit=True,
-                version_comment="Updated test",
-                always_update=True,
+            # Verify the converted storage content reaches the REST request.
+            pages_mixin.confluence.put.assert_called_once_with(
+                f"rest/api/content/{page_id}",
+                params={"status": "current"},
+                data={
+                    "id": page_id,
+                    "title": title,
+                    "type": "page",
+                    "body": {
+                        "storage": {
+                            "value": storage_format,
+                            "representation": "storage",
+                        }
+                    },
+                    "version": {
+                        "number": 2,
+                        "minorEdit": True,
+                        "message": "Updated test",
+                    },
+                },
             )
 
     def test_update_page_with_parent_id(self, pages_mixin):
@@ -1550,16 +1631,21 @@ class TestPagesMixin:
             )
 
             # Assert
-            pages_mixin.confluence.update_page.assert_called_once_with(
-                page_id=page_id,
-                title=title,
-                body=body,
-                type="page",
-                representation="storage",
-                minor_edit=is_minor_edit,
-                version_comment=version_comment,
-                always_update=True,
-                parent_id=parent_id,
+            pages_mixin.confluence.put.assert_called_once_with(
+                f"rest/api/content/{page_id}",
+                params={"status": "current"},
+                data={
+                    "id": page_id,
+                    "title": title,
+                    "type": "page",
+                    "body": {"storage": {"value": body, "representation": "storage"}},
+                    "version": {
+                        "number": 2,
+                        "minorEdit": is_minor_edit,
+                        "message": version_comment,
+                    },
+                    "ancestors": [{"type": "page", "id": parent_id}],
+                },
             )
             assert result.id == page_id
             assert result.title == title
@@ -2163,6 +2249,7 @@ class TestPagesOAuthMixin:
                 )
 
                 # Verify v1 API was NOT called
+                oauth_pages_mixin.confluence.put.assert_not_called()
                 oauth_pages_mixin.confluence.update_page.assert_not_called()
 
                 # Verify result is a ConfluencePage
