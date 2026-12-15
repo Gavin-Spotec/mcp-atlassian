@@ -8,6 +8,7 @@ from unittest.mock import AsyncMock, Mock, patch
 import pytest
 from fastmcp import Client, FastMCP
 
+from mcp_atlassian.exceptions import ScopeViolationError
 from mcp_atlassian.servers.context import MainAppContext
 from mcp_atlassian.servers.jira import jira_mcp
 
@@ -16,9 +17,11 @@ from mcp_atlassian.servers.jira import jira_mcp
 def clients():
     jira = Mock()
     jira.config.is_cloud = True
+    jira.config.projects_filter = None
     jira.ensure_confluence_link.return_value = {"verified": True, "action": "created"}
     confluence = Mock()
     confluence.config.is_cloud = True
+    confluence.config.spaces_filter = None
     confluence.config.url = "https://test.atlassian.net/wiki"
     confluence.get_page_content.return_value = SimpleNamespace(
         id="123", title="Real page title", type="page", status="current"
@@ -30,7 +33,13 @@ def clients():
 async def connection(clients, read_only=False):
     @asynccontextmanager
     async def lifespan(server):
-        yield {"app_lifespan_context": MainAppContext(read_only=read_only)}
+        yield {
+            "app_lifespan_context": MainAppContext(
+                full_jira_config=clients[0].config,
+                full_confluence_config=clients[1].config,
+                read_only=read_only,
+            )
+        }
 
     server = FastMCP("test", lifespan=lifespan)
     server.mount(jira_mcp, namespace="jira")
@@ -83,6 +92,36 @@ async def test_read_only_blocks_before_resolving_clients(clients):
         get_jira.assert_not_awaited()
         get_confluence.assert_not_awaited()
     clients[0].ensure_confluence_link.assert_not_called()
+
+
+@pytest.mark.anyio
+async def test_link_checks_both_allowlists(clients: tuple[Mock, Mock]) -> None:
+    jira, confluence = clients
+    jira.config.projects_filter = "TEST"
+    confluence.config.spaces_filter = "T"
+    async with connection(clients) as (client, _, get_confluence):
+        await client.call_tool("jira_ensure_confluence_link", ARGS)
+        get_confluence.assert_awaited_once()
+    jira.ensure_issue_allowed.assert_called_once_with("TEST-1")
+    confluence.ensure_content_allowed.assert_called_once_with("123")
+    jira.ensure_confluence_link.assert_called_once()
+
+
+@pytest.mark.anyio
+async def test_forbidden_space_blocks_page_read_and_link(
+    clients: tuple[Mock, Mock],
+) -> None:
+    jira, confluence = clients
+    confluence.config.spaces_filter = "OTHER"
+    confluence.ensure_content_allowed.side_effect = ScopeViolationError("Denied")
+    async with connection(clients) as (client, _, __):
+        result = await client.call_tool(
+            "jira_ensure_confluence_link", ARGS, raise_on_error=False
+        )
+        assert result.is_error
+    confluence.ensure_content_allowed.assert_called_once_with("123")
+    confluence.get_page_content.assert_not_called()
+    jira.ensure_confluence_link.assert_not_called()
 
 
 @pytest.mark.anyio
